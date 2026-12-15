@@ -1,5 +1,2 @@
-PLACEHOLDER - replace this file with the real usign public key.
-Generate a key pair on the router:
-  usign -G -s /root/update.sec -p keys/update.pub
-Register the contents of update.sec as the GitHub Actions secret
-USIGN_PRIVATE_KEY, then delete update.sec from the router.
+untrusted comment: public key dbf38846cf3be4b7
+RWTb84hGzzvkt55mk65hY4drRJvJqePbp6w0ZVLc41hsSzMUfvbt71AI
