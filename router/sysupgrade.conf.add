@@ -1,0 +1,9 @@
+# Files to preserve across sysupgrade (appended to /etc/sysupgrade.conf
+# by router/install.sh).
+/etc/init.d/tailscale
+/etc/config/tailscale
+/etc/tailscale/
+/usr/sbin/tailscale
+/usr/sbin/tailscaled
+/usr/sbin/tailscale-update
+/etc/crontabs/root

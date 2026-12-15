@@ -1,0 +1,18 @@
+# Build tags for the combined tailscale/tailscaled binary.
+# One tag per line; blank lines and lines starting with # are ignored.
+# Based on the OpenWrt official tailscale package, with additional omissions.
+ts_include_cli
+ts_omit_aws
+ts_omit_bird
+ts_omit_capture
+ts_omit_clientupdate
+ts_omit_completion
+ts_omit_debugeventbus
+ts_omit_flashappliance
+ts_omit_kube
+ts_omit_systray
+ts_omit_syspolicy
+ts_omit_taildrop
+ts_omit_tap
+ts_omit_tpm
+ts_omit_webclient

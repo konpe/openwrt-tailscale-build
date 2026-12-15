@@ -1,0 +1,268 @@
+#!/bin/sh
+# tailscale-update: check GitHub Releases for a newer custom Tailscale
+# build and apply it with signature verification, health check and
+# automatic rollback. Designed to run daily from cron on OpenWrt.
+#
+# Usage: tailscale-update [--check] [--force]
+#   --check  report only, do not download or apply
+#   --force  ignore soak period and the auto-update switch
+#
+# Configuration (UCI section tailscale.update):
+#   repo         GitHub repository (default konpe/openwrt-tailscale-build)
+#   target       build target name (default arm64)
+#   auto         1 = apply updates from cron (default 1)
+#   soak_days    days to wait after first seeing a release (default 3)
+#   hold_version version to never apply automatically (default empty)
+#   health_peer  optional peer name/IP to ping after update (default empty)
+
+set -u
+
+BASE=/mnt/external/tailscale
+VERSIONS_DIR="$BASE/versions"
+STATE_DIR="$BASE/update-state"
+KEY_DIR=/etc/tailscale/update-keys
+LOCK_DIR=/var/run/tailscale-update.lock
+
+MODE=apply
+case "${1:-}" in
+	"") ;;
+	--check) MODE=check ;;
+	--force) MODE=force ;;
+	*) echo "usage: $0 [--check|--force]" >&2; exit 2 ;;
+esac
+
+log() {
+	logger -t tailscale-update "$*"
+	echo "$*"
+}
+
+uci_get() {
+	# $1 = option, $2 = default
+	local v
+	v="$(uci -q get "tailscale.update.$1" 2>/dev/null)" || v=""
+	[ -n "$v" ] && echo "$v" || echo "$2"
+}
+
+REPO="$(uci_get repo konpe/openwrt-tailscale-build)"
+TARGET="$(uci_get target arm64)"
+AUTO="$(uci_get auto 1)"
+SOAK_DAYS="$(uci_get soak_days 3)"
+HOLD_VERSION="$(uci_get hold_version "")"
+HEALTH_PEER="$(uci_get health_peer "")"
+
+# Compare dotted versions: returns 0 if equal, 1 if $1 > $2, 2 if $1 < $2.
+ver_cmp() {
+	local a1 a2 a3 b1 b2 b3
+	IFS=. read -r a1 a2 a3 <<EOF
+$1
+EOF
+	IFS=. read -r b1 b2 b3 <<EOF
+$2
+EOF
+	a1=${a1:-0}; a2=${a2:-0}; a3=${a3:-0}
+	b1=${b1:-0}; b2=${b2:-0}; b3=${b3:-0}
+	[ "$a1" -gt "$b1" ] && return 1
+	[ "$a1" -lt "$b1" ] && return 2
+	[ "$a2" -gt "$b2" ] && return 1
+	[ "$a2" -lt "$b2" ] && return 2
+	[ "$a3" -gt "$b3" ] && return 1
+	[ "$a3" -lt "$b3" ] && return 2
+	return 0
+}
+
+current_version() {
+	local link
+	link="$(readlink "$BASE/current" 2>/dev/null)" || link=""
+	case "$link" in
+		versions/*) echo "${link#versions/}" | sed 's/-r[0-9]*$//' ;;
+		*) echo "0.0.0" ;;
+	esac
+}
+
+record_result() {
+	mkdir -p "$STATE_DIR"
+	echo "$(date '+%Y-%m-%d %H:%M:%S') $*" > "$STATE_DIR/last-result"
+}
+
+# --- lock -----------------------------------------------------------------
+if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+	log "another tailscale-update is running; exiting"
+	exit 0
+fi
+TMPDIR_WORK=""
+cleanup() {
+	rmdir "$LOCK_DIR" 2>/dev/null
+	[ -n "$TMPDIR_WORK" ] && rm -rf "$TMPDIR_WORK"
+}
+trap cleanup EXIT INT TERM
+
+mkdir -p "$VERSIONS_DIR" "$STATE_DIR"
+
+# --- find latest release ----------------------------------------------------
+API_JSON="$(curl -fsSL -m 30 -H 'Accept: application/vnd.github+json' \
+	"https://api.github.com/repos/${REPO}/releases/latest")" || {
+	log "failed to query GitHub API for ${REPO}"
+	record_result "error: GitHub API query failed"
+	exit 1
+}
+TAG="$(echo "$API_JSON" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -1)"
+case "$TAG" in
+	v*-r*) ;;
+	*) log "unexpected tag format: $TAG"; exit 1 ;;
+esac
+LATEST_VERSION="$(echo "$TAG" | sed 's/^v//; s/-r[0-9]*$//')"
+LATEST_REVISION="$(echo "$TAG" | sed 's/.*-r//')"
+CURRENT_VERSION="$(current_version)"
+
+log "current=${CURRENT_VERSION} latest=${LATEST_VERSION}-r${LATEST_REVISION}"
+
+ver_cmp "$LATEST_VERSION" "$CURRENT_VERSION"
+case $? in
+	0) log "already up to date"; record_result "up to date (${CURRENT_VERSION})"; exit 0 ;;
+	2) log "latest release is older than current; not downgrading"; exit 0 ;;
+esac
+
+if [ "$MODE" = check ]; then
+	log "update available: ${CURRENT_VERSION} -> ${LATEST_VERSION}-r${LATEST_REVISION}"
+	exit 0
+fi
+
+if [ "$MODE" = apply ] && [ "$AUTO" != 1 ]; then
+	log "auto-update disabled (tailscale.update.auto=0)"
+	exit 0
+fi
+
+if [ -n "$HOLD_VERSION" ] && [ "$LATEST_VERSION" = "$HOLD_VERSION" ]; then
+	log "version ${LATEST_VERSION} is held; skipping"
+	exit 0
+fi
+
+if grep -qx "${LATEST_VERSION}-r${LATEST_REVISION}" "$STATE_DIR/failed-versions" 2>/dev/null; then
+	log "version ${LATEST_VERSION}-r${LATEST_REVISION} previously failed; skipping"
+	exit 0
+fi
+
+# --- soak period (from first time this router saw the release) -------------
+NOW="$(date +%s)"
+FIRST_SEEN_FILE="$STATE_DIR/first-seen-${LATEST_VERSION}-r${LATEST_REVISION}"
+if [ ! -f "$FIRST_SEEN_FILE" ]; then
+	echo "$NOW" > "$FIRST_SEEN_FILE"
+fi
+FIRST_SEEN="$(cat "$FIRST_SEEN_FILE")"
+AGE_DAYS=$(( (NOW - FIRST_SEEN) / 86400 ))
+if [ "$MODE" != force ] && [ "$AGE_DAYS" -lt "$SOAK_DAYS" ]; then
+	log "soak period: ${LATEST_VERSION} first seen ${AGE_DAYS}d ago, waiting ${SOAK_DAYS}d"
+	record_result "soaking ${LATEST_VERSION} (${AGE_DAYS}/${SOAK_DAYS}d)"
+	exit 0
+fi
+
+# --- warn if the build workflow was auto-disabled ---------------------------
+WF_STATE="$(curl -fsSL -m 30 -H 'Accept: application/vnd.github+json' \
+	"https://api.github.com/repos/${REPO}/actions/workflows/build.yml" 2>/dev/null \
+	| sed -n 's/.*"state": *"\([^"]*\)".*/\1/p' | head -1)"
+if [ "$WF_STATE" = disabled_inactivity ]; then
+	log "WARNING: build workflow is disabled_inactivity; re-enable it on GitHub"
+fi
+
+# --- download and verify ------------------------------------------------------
+ASSET="tailscale-${LATEST_VERSION}-r${LATEST_REVISION}-${TARGET}.tar.gz"
+DL_BASE="https://github.com/${REPO}/releases/download/${TAG}"
+TMPDIR_WORK="$(mktemp -d "$BASE/.update.XXXXXX")"
+
+for f in "$ASSET" SHA256SUMS SHA256SUMS.sig; do
+	curl -fsSL -m 300 -o "$TMPDIR_WORK/$f" "$DL_BASE/$f" || {
+		log "download failed: $f"
+		record_result "error: download failed ($f)"
+		exit 1
+	}
+done
+
+VERIFIED=0
+for key in "$KEY_DIR"/*.pub; do
+	[ -f "$key" ] || continue
+	if usign -V -q -p "$key" -m "$TMPDIR_WORK/SHA256SUMS" -x "$TMPDIR_WORK/SHA256SUMS.sig"; then
+		VERIFIED=1
+		break
+	fi
+done
+if [ "$VERIFIED" != 1 ]; then
+	log "signature verification failed; aborting"
+	record_result "error: signature verification failed for ${TAG}"
+	exit 1
+fi
+
+(cd "$TMPDIR_WORK" && sha256sum -c SHA256SUMS >/dev/null) || {
+	log "sha256 verification failed; aborting"
+	record_result "error: sha256 verification failed for ${TAG}"
+	exit 1
+}
+
+# Reject unexpected archive contents before extracting.
+EXPECTED_DIR="tailscale-${LATEST_VERSION}-r${LATEST_REVISION}-${TARGET}"
+if tar -tzf "$TMPDIR_WORK/$ASSET" | grep -qv "^${EXPECTED_DIR}/"; then
+	log "unexpected paths in archive; aborting"
+	record_result "error: unexpected archive contents for ${TAG}"
+	exit 1
+fi
+tar -xzf "$TMPDIR_WORK/$ASSET" -C "$TMPDIR_WORK"
+NEW_BIN="$TMPDIR_WORK/$EXPECTED_DIR/tailscale.combined"
+chmod 755 "$NEW_BIN"
+
+REPORTED="$(TS_BE_CLI=1 "$NEW_BIN" version 2>/dev/null | head -1)"
+if [ "$REPORTED" != "$LATEST_VERSION" ]; then
+	log "binary reports version '${REPORTED}', expected '${LATEST_VERSION}'; aborting"
+	record_result "error: version mismatch for ${TAG} (reported ${REPORTED})"
+	exit 1
+fi
+
+# --- install and switch -------------------------------------------------------
+DEST="$VERSIONS_DIR/${LATEST_VERSION}-r${LATEST_REVISION}"
+rm -rf "$DEST"
+mv "$TMPDIR_WORK/$EXPECTED_DIR" "$DEST"
+
+PREV_LINK="$(readlink "$BASE/current" 2>/dev/null)" || PREV_LINK=""
+switch_current() {
+	ln -s "$1" "$BASE/current.tmp"
+	mv -f "$BASE/current.tmp" "$BASE/current"
+}
+switch_current "versions/${LATEST_VERSION}-r${LATEST_REVISION}"
+
+/etc/init.d/tailscale restart
+
+# --- health check ---------------------------------------------------------------
+healthy=0
+i=0
+while [ "$i" -lt 60 ]; do
+	if /usr/sbin/tailscale status --json 2>/dev/null | grep -q '"BackendState": *"Running"' \
+		&& /usr/sbin/tailscale ip -4 >/dev/null 2>&1; then
+		healthy=1
+		break
+	fi
+	sleep 2
+	i=$((i + 2))
+done
+if [ "$healthy" = 1 ] && [ -n "$HEALTH_PEER" ]; then
+	/usr/sbin/tailscale ping -c 1 --timeout 10s "$HEALTH_PEER" >/dev/null 2>&1 || healthy=0
+fi
+
+if [ "$healthy" != 1 ]; then
+	log "health check failed for ${TAG}; rolling back"
+	echo "${LATEST_VERSION}-r${LATEST_REVISION}" >> "$STATE_DIR/failed-versions"
+	if [ -n "$PREV_LINK" ]; then
+		switch_current "$PREV_LINK"
+		/etc/init.d/tailscale restart
+	fi
+	record_result "rolled back from ${TAG} (health check failed)"
+	exit 1
+fi
+
+# --- prune old generations (keep current and previous) -------------------------
+cd "$VERSIONS_DIR" || exit 0
+ls -t | tail -n +3 | while read -r old; do
+	[ -n "$old" ] && rm -rf -- "$old"
+done
+rm -f "$STATE_DIR"/first-seen-*
+
+log "updated to ${LATEST_VERSION}-r${LATEST_REVISION}"
+record_result "updated to ${LATEST_VERSION}-r${LATEST_REVISION}"
+exit 0
