@@ -18,13 +18,22 @@ REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 BASE=/mnt/external/tailscale
 BACKUP_DIR="$BASE/backup-$(date +%Y%m%d-%H%M%S)"
 SUCCESS=0
+INIT_CHANGED=0
+SYMLINKS_CHANGED=0
 
 restore_on_failure() {
-	if [ "$SUCCESS" != 1 ]; then
+	# Only undo what was actually changed. In particular, removing
+	# /usr/sbin/tailscaled before the symlinks were replaced would
+	# whiteout the ROM-baked apk binary in the overlay.
+	if [ "$SUCCESS" != 1 ] && { [ "$INIT_CHANGED" = 1 ] || [ "$SYMLINKS_CHANGED" = 1 ]; }; then
 		echo "install failed; restoring original init script and symlinks" >&2
-		[ -f "$BACKUP_DIR/tailscale.init" ] && cp "$BACKUP_DIR/tailscale.init" /etc/init.d/tailscale
-		rm -f /usr/sbin/tailscaled
-		ln -sf tailscaled /usr/sbin/tailscale
+		if [ "$INIT_CHANGED" = 1 ] && [ -f "$BACKUP_DIR/tailscale.init" ]; then
+			cp "$BACKUP_DIR/tailscale.init" /etc/init.d/tailscale
+		fi
+		if [ "$SYMLINKS_CHANGED" = 1 ]; then
+			rm -f /usr/sbin/tailscaled
+			ln -sf tailscaled /usr/sbin/tailscale
+		fi
 		/etc/init.d/tailscale restart || true
 	fi
 }
@@ -52,6 +61,7 @@ cp /etc/config/tailscale "$BACKUP_DIR/tailscale.config" 2>/dev/null || true
 echo "backup: $BACKUP_DIR"
 
 # --- install files -------------------------------------------------------------
+INIT_CHANGED=1
 cp "$REPO_DIR/router/tailscale.init" /etc/init.d/tailscale
 chmod 755 /etc/init.d/tailscale
 cp "$REPO_DIR/router/tailscale-update" /usr/sbin/tailscale-update
@@ -90,6 +100,7 @@ if [ -n "$PKG_VERSION" ]; then
 fi
 
 # --- symlinks + first download ------------------------------------------------------
+SYMLINKS_CHANGED=1
 ln -sf "$BASE/current/tailscale.combined" /usr/sbin/tailscaled
 ln -sf "$BASE/current/tailscale.combined" /usr/sbin/tailscale
 /etc/init.d/tailscale enable

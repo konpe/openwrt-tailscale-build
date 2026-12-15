@@ -79,6 +79,15 @@ current_version() {
 	esac
 }
 
+current_revision() {
+	local link
+	link="$(readlink "$BASE/current" 2>/dev/null)" || link=""
+	case "$link" in
+		versions/*-r*) echo "${link##*-r}" ;;
+		*) echo "0" ;;
+	esac
+}
+
 record_result() {
 	mkdir -p "$STATE_DIR"
 	echo "$(date '+%Y-%m-%d %H:%M:%S') $*" > "$STATE_DIR/last-result"
@@ -113,12 +122,30 @@ esac
 LATEST_VERSION="$(echo "$TAG" | sed 's/^v//; s/-r[0-9]*$//')"
 LATEST_REVISION="$(echo "$TAG" | sed 's/.*-r//')"
 CURRENT_VERSION="$(current_version)"
+CURRENT_REVISION="$(current_revision)"
 
-log "current=${CURRENT_VERSION} latest=${LATEST_VERSION}-r${LATEST_REVISION}"
+log "current=${CURRENT_VERSION}-r${CURRENT_REVISION} latest=${LATEST_VERSION}-r${LATEST_REVISION}"
+
+# Warn if the build workflow was auto-disabled. This must run even when
+# already up to date: a disabled workflow means no new release appears,
+# so "up to date" is exactly the state in which the warning matters.
+WF_STATE="$(curl -fsSL -m 30 -H 'Accept: application/vnd.github+json' \
+	"https://api.github.com/repos/${REPO}/actions/workflows/build.yml" 2>/dev/null \
+	| sed -n 's/.*"state": *"\([^"]*\)".*/\1/p' | head -1)"
+if [ "$WF_STATE" = disabled_inactivity ]; then
+	log "WARNING: build workflow is disabled_inactivity; re-enable it on GitHub"
+fi
 
 ver_cmp "$LATEST_VERSION" "$CURRENT_VERSION"
 case $? in
-	0) log "already up to date"; record_result "up to date (${CURRENT_VERSION})"; exit 0 ;;
+	0)
+		# Same upstream version: only a newer build revision is an update.
+		if [ "$LATEST_REVISION" -le "$CURRENT_REVISION" ]; then
+			log "already up to date"
+			record_result "up to date (${CURRENT_VERSION}-r${CURRENT_REVISION})"
+			exit 0
+		fi
+		;;
 	2) log "latest release is older than current; not downgrading"; exit 0 ;;
 esac
 
@@ -154,14 +181,6 @@ if [ "$MODE" != force ] && [ "$AGE_DAYS" -lt "$SOAK_DAYS" ]; then
 	log "soak period: ${LATEST_VERSION} first seen ${AGE_DAYS}d ago, waiting ${SOAK_DAYS}d"
 	record_result "soaking ${LATEST_VERSION} (${AGE_DAYS}/${SOAK_DAYS}d)"
 	exit 0
-fi
-
-# --- warn if the build workflow was auto-disabled ---------------------------
-WF_STATE="$(curl -fsSL -m 30 -H 'Accept: application/vnd.github+json' \
-	"https://api.github.com/repos/${REPO}/actions/workflows/build.yml" 2>/dev/null \
-	| sed -n 's/.*"state": *"\([^"]*\)".*/\1/p' | head -1)"
-if [ "$WF_STATE" = disabled_inactivity ]; then
-	log "WARNING: build workflow is disabled_inactivity; re-enable it on GitHub"
 fi
 
 # --- download and verify ------------------------------------------------------
