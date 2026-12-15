@@ -122,7 +122,7 @@ jobs:
           umask 077
           printf '%s\n' "$USIGN_PRIVATE_KEY" > update.sec
           cd dist
-          sha256sum ./*.tar.gz | sed 's| \./|  |' > SHA256SUMS
+          sha256sum ./*.tar.gz | sed 's| \./| |' > SHA256SUMS
           signify-openbsd -S -s ../update.sec -m SHA256SUMS -x SHA256SUMS.sig
           signify-openbsd -V -p ../keys/update.pub -m SHA256SUMS -x SHA256SUMS.sig
           cd ..
